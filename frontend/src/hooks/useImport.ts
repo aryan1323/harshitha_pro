@@ -6,9 +6,7 @@ import {
   addPendingEntry,
   addRetryEntry,
   failEntry,
-  mergeSummaries,
-  recordJobCompletion,
-  remapSummary,
+  finalizeJobCompletion,
   type HistoryEntry,
 } from '@/lib/history';
 import type { ImportProgress, ImportSummary, ParseResult, RawRow } from '@/types';
@@ -22,7 +20,7 @@ export interface ImportState {
   parseResult: ParseResult | null;
   progress: ImportProgress | null;
   summary: ImportSummary | null;
-  /** History entry id backing the current results view (for retry merging). */
+  /** History entry id backing the current results view. */
   historyId: string | null;
   error: string | null;
 }
@@ -38,9 +36,8 @@ const initial: ImportState = {
   error: null,
 };
 
-interface MergeTarget {
-  originId: string;
-  originFileName: string;
+interface RetryContext {
+  originId: string | null;
   retryMap: number[];
   baseSummary: ImportSummary;
 }
@@ -74,17 +71,19 @@ export function useImport() {
   const fallbackStep = (s: ImportState): Step =>
     s.summary ? 'results' : s.parseResult ? 'preview' : 'upload';
 
-  /**
-   * Enqueue a background job for the given rows and watch its stream.
-   * With a `merge` target, results are merged back into the original import
-   * instead of becoming a separate one.
-   */
-  const launchJob = useCallback(async (rows: RawRow[], fileName: string, merge?: MergeTarget) => {
+  /** Enqueue a background job for the given rows and watch its stream. */
+  const launchJob = useCallback(async (rows: RawRow[], fileName: string, retry?: RetryContext) => {
     setState((s) => ({ ...s, step: 'importing', error: null, progress: null, fileName }));
     try {
       const jobId = await startImport(rows);
-      if (merge) {
-        addRetryEntry(jobId, fileName, rows.length, merge.originId, merge.retryMap);
+      if (retry) {
+        addRetryEntry(
+          jobId,
+          fileName,
+          retry.baseSummary.totalRows,
+          retry.originId ?? '',
+          retry.retryMap
+        );
       } else {
         addPendingEntry(jobId, fileName, rows.length);
       }
@@ -97,22 +96,11 @@ export function useImport() {
           setState((s) => (s.step === 'importing' ? { ...s, progress } : s));
         },
         onDone: (summary) => {
-          recordJobCompletion(jobId, summary);
-          const finalSummary = merge
-            ? mergeSummaries(merge.baseSummary, remapSummary(summary, merge.retryMap))
-            : summary;
-          const finalFileName = merge ? merge.originFileName : fileName;
-          const historyId = merge ? merge.originId : jobId;
+          const final = finalizeJobCompletion(jobId, summary, retry?.baseSummary);
           if (watchedJobRef.current !== jobId) return;
           setState((s) =>
             s.step === 'importing'
-              ? {
-                  ...s,
-                  summary: finalSummary,
-                  fileName: finalFileName,
-                  historyId,
-                  step: 'results',
-                }
+              ? { ...s, summary: final, fileName, historyId: jobId, step: 'results' }
               : s
           );
         },
@@ -155,25 +143,20 @@ export function useImport() {
 
   /**
    * Re-run only the skipped rows (typically after the user edited them).
-   * Results merge back into the original import — not a separate one.
+   * The original import stays untouched; a NEW import with the SAME file
+   * name (marked "edited") is created containing the full dataset: the
+   * original's imported records (carried over) plus the retried results.
    */
   const retrySkipped = useCallback(async () => {
     const summary = state.summary;
     const skipped = summary?.skipped;
     if (!summary || !skipped || skipped.length === 0) return;
-    const merge: MergeTarget | undefined = state.historyId
-      ? {
-          originId: state.historyId,
-          originFileName: state.fileName,
-          retryMap: skipped.map((s) => s.rowIndex),
-          baseSummary: summary,
-        }
-      : undefined;
-    await launchJob(
-      skipped.map((s) => s.raw),
-      `Retry - ${state.fileName || 'import.csv'}`,
-      merge
-    );
+    const fileName = state.fileName || 'import.csv';
+    await launchJob(skipped.map((s) => s.raw), fileName, {
+      originId: state.historyId,
+      retryMap: skipped.map((s) => s.rowIndex),
+      baseSummary: summary,
+    });
   }, [state.summary, state.fileName, state.historyId, launchJob]);
 
   /** Edit a raw cell on the preview table (before AI import). */
